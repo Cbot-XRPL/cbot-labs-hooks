@@ -11,12 +11,40 @@ verifiable against those live accounts.
 
 | | |
 |---|---|
-| Hook hash | `834741D6864C005D03AA82CCA6ECABA133B9016688E71A02E4A443707367A0E3` |
-| Binary | [`hook/amm-v2-remitadd.wasm`](hook/amm-v2-remitadd.wasm) — 57,623 bytes |
+| Hook hash | `9513A84D9D3F5EF3276E9BEDC3E0EB112600F4AC7517FAFCAFFA8A989FB29D3A` |
+| Binary | [`hook/amm-v2-remitadd.wasm`](hook/amm-v2-remitadd.wasm) — 57,711 bytes |
 | Source | [`hook/amm-v2-remitadd.c`](hook/amm-v2-remitadd.c) |
 | Namespace | `sha256("amm-v2-hook")` = `6691371A…` |
 | `HookOn` | `…F77F…BFFFFE` → fires on `Payment` (0) and `Invoke` (99) |
-| Live on | `rAMMznwkgL1BB6o4eYWufMAdy6t1LPgnf` (XAH/EVR) · `rLPXFdgvriFHXt7WYybqJSu49Ff5DRzq1u` (XAH/XXX) · `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` (XAH/RVN) |
+| Live on | `rAMMznwkgL1BB6o4eYWufMAdy6t1LPgnf` (XAH/EVR) · `rLPXFdgvriFHXt7WYybqJSu49Ff5DRzq1u` (XAH/XXX) |
+
+> ⬆ **If you deployed this pool from a release before 2026-12-10, you are running
+> `834741D6` — please upgrade.** `9513A84D` closes two issues that can cost an LP
+> their position. Neither is externally triggerable (no third party can attack your
+> pool with them), but both can fire on an ordinary withdrawal:
+>
+> - **REM burned the position before checking the payout could land.** `REM`
+>   decrements the reserves and `totalShares` and only *then* emits. There is no
+>   pending record for a `REM` and the callback handles only the `ADD` tag, so a
+>   payout that `tec`s at apply time was never reverted: the LP's **entire position
+>   was destroyed** and re-absorbed as yield by the remaining LPs. `834741D6` added
+>   this pre-check to `ADD`/`MIGRATE`/`SWAP` but not to `REM`. **Until you upgrade,
+>   an LP with `DepositAuth` or `RequireDestTag` set on their own account must clear
+>   it before withdrawing, or they lose the position** — front-ends should warn.
+> - **`ADD` accepted the pool's own LP token as a deposit leg** on the `Payment`
+>   path. The inbound decoder accepts both the trade IOU and the pool's LP token (so
+>   inbound LP can route to `REM`), and `ADD` is tested before `REM` — so LP sent
+>   with `CMD=ADD` was booked as a trade-IOU deposit the pool never received, either
+>   minting shares against a leg that does not exist or parking the amount in
+>   `cumPendIou` where the yield reconcile drags the IOU reserve down by it. The
+>   Remit `ADD` path already checked currency *and* issuer; this is the Payment
+>   path's missing equivalent.
+>
+> Also adds a missing iteration guard on one loop. +88 bytes, +597 worst-case
+> instructions (60,517 of 65,535). ⛔ **The blackholed XAH/RVN pool
+> `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` is permanently frozen on `834741D6`** — no
+> `SetHook` can ever be signed for it, so both issues stay open there by
+> construction and the LP caveat above applies to it forever.
 
 ---
 
@@ -118,20 +146,27 @@ few XAH). Then:
 
 ```bash
 node -e "const c=require('crypto'),fs=require('fs');console.log(c.createHash('sha512').update(fs.readFileSync('hook/amm-v2-remitadd.wasm')).digest('hex').slice(0,64).toUpperCase())"
-# → 834741D6864C005D03AA82CCA6ECABA133B9016688E71A02E4A443707367A0E3
-# then compare with slot 0 of any of the three live pools (ledger_entry hook / account_objects type=hook)
+# → 9513A84D9D3F5EF3276E9BEDC3E0EB112600F4AC7517FAFCAFFA8A989FB29D3A
+# then compare with slot 0 of either live pool (ledger_entry hook / account_objects type=hook)
 ```
 
-The `.c` reproduces this hash byte-for-byte on the public Xahau buildbox
-(`@transia/hooks-toolkit-cli compile-c`).
+⚠ **Build this with the reproducible `hook-repro` recipe, not the npm CLI.** The
+current `@xahau/hooks-cli` compiles this source to roughly **328,000 worst-case
+instructions against a 65,535 ceiling** — 5.5× over and uninstallable — because
+modern inlining multiplies each guarded loop by its `maxiter` at every call site,
+and it produces a *smaller* file while doing so, so size is not the tell. Always
+measure a build with the `hook_validate` RPC before deploying. See
+[`BUILDING-HOOKS.md`](../../../BUILDING-HOOKS.md).
 
 ## Lineage
 
 `07E5CA83` → `858715147E` → `6CF9DFE8` (partial-payment guard) → `F8B02C71` (1-sign dual-Remit ADD)
 → `414ECD6B` / `DF31BED9` (external-audit fixes, callback delivery truth, receivability pre-check)
 → `E8400EF2` → `C71EBD01` (`FEECCY`) → `E000F5F0` (u64-overflow guard on the FEECCY conversion)
-→ `B549537D` (2026-09-26: IOU-in reserve pricing fix) → **`834741D6`** (2026-10-01, live on all
-three pools).
+→ `B549537D` (2026-09-26: IOU-in reserve pricing fix) → `834741D6` (2026-10-01, was live on all
+three pools) → **`9513A84D`** (2026-11-06: `ADD` refuses the pool's own LP token; `REM`
+pre-checks receivability *before* the burn — live on XAH/EVR and XAH/XXX; XAH/RVN is
+blackholed and stays on `834741D6` permanently).
 
 `B549537D` fixed a pricing bug found in external review: the reconcile prelude assumed the inbound
 IOU was already on the trust line when the hook ran and settled the IOU reserve to `actual − in`

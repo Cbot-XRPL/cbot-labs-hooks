@@ -1440,7 +1440,7 @@ int64_t hook(uint32_t reserved)
            than crediting debt as reserve. Magnitude (iou_micro) is unchanged. */
         int _raw_pos = (raw & 0x4000000000000000ULL) != 0;   /* AUDIT #9 v2: in an STAmount value bit63 is the always-1 "is-IOU" TYPE flag; bit62 is the SIGN (positive 0xD.., negative 0x9..). Read bit62 for the low-node-frame sign. */
         int _pool_low = 0;
-        for (int _ci = 0; _ci < 20; _ci++)
+        for (int _ci = 0; AMM_GUARD(20), _ci < 20; _ci++)
         { if (hook_acc[_ci] != cfg_issuer[_ci]) { _pool_low = hook_acc[_ci] < cfg_issuer[_ci]; break; } }
         int _pool_pos = _pool_low ? _raw_pos : (!_raw_pos);
         if (!_pool_pos)
@@ -1673,6 +1673,18 @@ int64_t hook(uint32_t reserved)
     if (is_add)
     {
         if (is_invoke) AMM_ROLLBACK("amm: ADD needs XAH or IOU payment.");
+        /* The inbound IOU may be the trade IOU or this pool's OWN LP token —
+           the decoder accepts both so that inbound ALP can route to REM. ADD
+           must take only the trade IOU: without this, ALP sent with CMD=ADD
+           lands here (ADD is tested before REM) and in_iou_micro is booked as
+           a trade-IOU deposit the pool never received, either minting shares
+           against a leg that does not exist or parking the amount in
+           cumPendIou where the YIELD reconcile drags reserveIou down by it.
+           The Remit ADD path already checks currency AND issuer; this is the
+           Payment path's missing equivalent. First statement in the body, so
+           it precedes the anti-dust checks, the stash write and the counter
+           bump — nothing is written before the refusal. */
+        if (is_lp_iou_in) AMM_ROLLBACK("amm: ADD does not take the pool's LP token — send it alone to withdraw.");
         /* anti-dust — BITWISE flat conditions (no && nesting, depth budget):
            the dual-Remit path checks BOTH legs; Payment paths check their
            single leg as before (dual ⇒ is_xah_in==0, so the IOU check
@@ -2085,6 +2097,32 @@ int64_t hook(uint32_t reserved)
             if (reserveXah > (~(uint64_t)0) - in_xah_drops)
                 AMM_ROLLBACK("amm: reserve overflow dust.");
             reserveXah += in_xah_drops;
+        }
+        /* RECEIVABILITY PRE-CHECK — must run BEFORE the burn.
+           REM decrements reserveXah/reserveIou/totalShares and only then
+           emits. There is no pending record for a REM and cbak handles only
+           the ADD tag, so an emit that tecs at apply time is never reverted:
+           the LP's entire position is destroyed and re-absorbed as yield by
+           whoever is left. ADD, MIGRATE and SWAP each got this guard; REM was
+           not on the list that produced them. Unconditional here because REM
+           always emits both legs. */
+        {
+            uint8_t _rkl[34];
+            uint8_t _rdf[4];
+            AMM_ZERO(_rdf, 4);
+            if (util_keylet(SBUF(_rkl), KEYLET_ACCOUNT, SBUF(sender), 0, 0, 0, 0) == 34) {
+                if (slot_set(SBUF(_rkl), 20) == 20) {
+                    if (slot_subfield(20, sfFlags, 21) == 21) {
+                        if (slot(SBUF(_rdf), 21) == 4) {
+                            uint32_t _rf = UINT32_FROM_BUF(_rdf);
+                            if (_rf & 0x01000000U)
+                                AMM_ROLLBACK("amm: REM recipient has DepositAuth — remove it to withdraw.");
+                            if (_rf & 0x00020000U)
+                                AMM_ROLLBACK("amm: REM recipient requires a destination tag — clear it to withdraw.");
+                        }
+                    }
+                }
+            }
         }
         if (totalShares == 0) AMM_ROLLBACK("amm: pool empty.");
         /* Explicit burn-vs-totalShares guard. The downstream `xah_out >

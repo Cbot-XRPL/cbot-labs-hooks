@@ -54,7 +54,7 @@ Measured on the live AMM source, unchanged:
 
 | build | size | worst-case instructions |
 |---|---|---|
-| live on mainnet (`834741D6`) | 57,623 B | **59,920** — 91% of budget |
+| prior mainnet build (`834741D6`) | 57,623 B | **59,920** — 91% of budget |
 | current `@xahau/hooks-cli`, `-O3` | 57,046 B | **328,171** — 5.5× over, refused |
 
 Same source. Same guards — 92 call sites, identical ids, identical maxima, sum 1,726, in
