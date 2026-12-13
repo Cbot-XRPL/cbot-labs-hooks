@@ -201,6 +201,7 @@ Three source changes to `amm-v2-remitadd-recv.c`, built through the recipe above
 |---|---|---|---|
 | baseline, reproduces mainnet | `834741D6864C005D…` | 57,623 B | 59,920 (91%) |
 | patched | `9513A84D9D3F5EF3…` | 57,711 B | 60,517 (92%) |
+| later: same-ledger payout fix (2026-12-13) | `CC8B4BFD93572982…` | 59,973 B | 61,102 (93%) |
 
 **+88 bytes, +597 instructions, 5,018 left under the ceiling.** Stage by stage, so you can
 see where the bytes go:

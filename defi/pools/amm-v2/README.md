@@ -11,13 +11,39 @@ verifiable against those live accounts.
 
 | | |
 |---|---|
-| Hook hash | `9513A84D9D3F5EF3276E9BEDC3E0EB112600F4AC7517FAFCAFFA8A989FB29D3A` |
-| Binary | [`hook/amm-v2-remitadd.wasm`](hook/amm-v2-remitadd.wasm) — 57,711 bytes |
+| Hook hash | `CC8B4BFD935729829723B43E22D95F921DFD48075789C591AC544F966C6CE38C` |
+| Binary | [`hook/amm-v2-remitadd.wasm`](hook/amm-v2-remitadd.wasm) — 59,973 bytes |
 | Source | [`hook/amm-v2-remitadd.c`](hook/amm-v2-remitadd.c) |
 | Namespace | `sha256("amm-v2-hook")` = `6691371A…` |
 | `HookOn` | `…F77F…BFFFFE` → fires on `Payment` (0) and `Invoke` (99) |
-| Live on | `rAMMznwkgL1BB6o4eYWufMAdy6t1LPgnf` (XAH/EVR) · `rLPXFdgvriFHXt7WYybqJSu49Ff5DRzq1u` (XAH/XXX) |
+| Live on | `rAMMznwkgL1BB6o4eYWufMAdy6t1LPgnf` (XAH/EVR) · `rLPXFdgvriFHXt7WYybqJSu49Ff5DRzq1u` (XAH/XXX) · `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` (XAH/RVN) |
 
+> ⚠ **SECURITY UPGRADE — if you deployed this pool from a release before 2026-12-13
+> (`9513A84D`, `834741D6` or older), upgrade to `CC8B4BFD` now.** This one IS
+> externally triggerable and costs LPs money:
+>
+> - **A payout still in flight was re-absorbed as "yield".** Every value-moving command
+>   (`SWAP`, `REM`, the DAO flush, `DAOCLAIM`) lowers the reserve in state and pays out by an
+>   *emitted* transaction, which only applies in a later ledger. Until it applies, the
+>   pool's XAH balance / IOU trust line still holds the unpaid amount, and the yield
+>   reconcile at the start of the next command booked `balance − tracked` back into the
+>   reserve. So a second command in the same ledger (or in the next ledger, before the
+>   payout lands) priced on money already promised out: several same-direction swaps in
+>   one ledger, or an LP splitting a withdrawal into several `REM`s, were over-served
+>   and the other LPs paid for it. Fees did not stop it; the `REM` route has no fee.
+> - **The fix:** two pool-wide counters (`owedXah`, `owedIou`) in a new state key `0x04`,
+>   raised by every payout emit and cleared in the callback when the payout applies
+>   (success or `tec`), and excluded by both reconcile branches; a quiet-window heal
+>   (no emit for 6 ledgers; emitted txns expire by `L+5`) covers an `EmitFailure`. No
+>   per-user state, the 72-byte CFG is unchanged, and the upgrade is in place (same
+>   namespace and params, all state kept). Install it when the pool is quiet (its last
+>   transaction 6+ ledgers old) so no old-build payout is in flight across the swap.
+> - Reported privately by an external reviewer; fixed and live on all three onexah.io
+>   pools 2026-12-13 (the blackholed pools were upgraded through their governed escape
+>   hatch and re-blackholed). Proven with a new same-ledger test suite (fails on
+>   `9513A84D`, passes on `CC8B4BFD`) and on testnet (3 same-ledger sells over-paid
+>   6.33 XAH on `9513A84D`, 0 on `CC8B4BFD`).
+>
 > ⬆ **If you deployed this pool from a release before 2026-12-10, you are running
 > `834741D6` — please upgrade.** `9513A84D` closes two issues that can cost an LP
 > their position. Neither is externally triggerable (no third party can attack your
@@ -41,10 +67,9 @@ verifiable against those live accounts.
 >   path's missing equivalent.
 >
 > Also adds a missing iteration guard on one loop. +88 bytes, +597 worst-case
-> instructions (60,517 of 65,535). ⛔ **The blackholed XAH/RVN pool
-> `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` is permanently frozen on `834741D6`** — no
-> `SetHook` can ever be signed for it, so both issues stay open there by
-> construction and the LP caveat above applies to it forever.
+> instructions (60,517 of 65,535). The blackholed XAH/RVN pool
+> `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` was on `834741D6` until 2026-12-13, when it moved to
+> `CC8B4BFD` (which includes these fixes) through its governed escape hatch.
 
 ---
 
@@ -146,7 +171,7 @@ few XAH). Then:
 
 ```bash
 node -e "const c=require('crypto'),fs=require('fs');console.log(c.createHash('sha512').update(fs.readFileSync('hook/amm-v2-remitadd.wasm')).digest('hex').slice(0,64).toUpperCase())"
-# → 9513A84D9D3F5EF3276E9BEDC3E0EB112600F4AC7517FAFCAFFA8A989FB29D3A
+# → CC8B4BFD935729829723B43E22D95F921DFD48075789C591AC544F966C6CE38C
 # then compare with slot 0 of either live pool (ledger_entry hook / account_objects type=hook)
 ```
 
@@ -164,9 +189,10 @@ measure a build with the `hook_validate` RPC before deploying. See
 → `414ECD6B` / `DF31BED9` (external-audit fixes, callback delivery truth, receivability pre-check)
 → `E8400EF2` → `C71EBD01` (`FEECCY`) → `E000F5F0` (u64-overflow guard on the FEECCY conversion)
 → `B549537D` (2026-09-26: IOU-in reserve pricing fix) → `834741D6` (2026-10-01, was live on all
-three pools) → **`9513A84D`** (2026-11-06: `ADD` refuses the pool's own LP token; `REM`
-pre-checks receivability *before* the burn — live on XAH/EVR and XAH/XXX; XAH/RVN is
-blackholed and stays on `834741D6` permanently).
+three pools) → `9513A84D` (2026-11-06: `ADD` refuses the pool's own LP token; `REM`
+pre-checks receivability *before* the burn) → **`CC8B4BFD`** (2026-12-13: same-ledger payout
+fix — owed counters in key `0x04`; live on all three pools, XAH/RVN moved off `834741D6`
+through its governed escape hatch).
 
 `B549537D` fixed a pricing bug found in external review: the reconcile prelude assumed the inbound
 IOU was already on the trust line when the hook ran and settled the IOU reserve to `actual − in`

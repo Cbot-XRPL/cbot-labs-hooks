@@ -50,7 +50,7 @@ const NETID = NETWORK === 'mainnet' ? 21337 : 21338;
 const MAX_FEE_XAH = Number(opt('--maxfee', 80));
 
 // AMM v2 hook constants (do not change).
-const EXPECT_HASH = '9513A84D9D3F5EF3276E9BEDC3E0EB112600F4AC7517FAFCAFFA8A989FB29D3A';   /* 2026-11-06: ADD refuses the pool's own LP token + REM pre-checks receivability BEFORE the burn; was 834741D6 (10-01 receivability pre-checks on ADD/MIGRATE/SWAP + stash-excluded XAH write-down), was B549537D (09-26 IOU-in reserve fix) */
+const EXPECT_HASH = 'CC8B4BFD935729829723B43E22D95F921DFD48075789C591AC544F966C6CE38C';   /* 2026-12-13: same-ledger payout fix (pool-wide owed counters, state key 0x04); was 9513A84D (11-06 ADD own-LP refusal + REM receivability pre-check) */
 const HOOK_ON = 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF77FFFFFFFFFFFFFFFFFBFFFFE'; // fires on Payment(0) + Invoke(99)
 const NS = crypto.createHash('sha256').update('amm-v2-hook').digest('hex').toUpperCase();
 const WASM_PATH = path.join(__dirname, 'hook', 'amm-v2-remitadd.wasm');

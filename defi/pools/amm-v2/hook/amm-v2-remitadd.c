@@ -41,6 +41,9 @@
  *   0x03 + 20-byte LP account + 11 zeros -> pending ADD credit
  *       u8 side (1 = XAH pending, 2 = IOU pending)
  *       u64 amount (drops for side=1, micro for side=2)
+ *   0x04 + 31 zeros                 -> OWED: emitted-but-unapplied payouts (24 bytes, BE)
+ *       u64 owedXah (drops)  u64 owedIou (micro)  u32 lastEmitLedger  4 B pad
+ *       Absent = all zero. See AMM_OWED_* below.
  *
  * Notes:
  *   - ADD is a 2-step protocol: LP sends one side first, then the other.
@@ -96,6 +99,43 @@
 #define AMM_PEND_LEN      9U
 #define AMM_PEND_SIDE_XAH 1U
 #define AMM_PEND_SIDE_IOU 2U
+
+/* OWED (2026-12, same-ledger payout fix). Every value-moving command lowers a
+   tracked quantity (reserveXah / reserveIou / cumDao*) and pays it out by an
+   EMITTED txn that applies in a LATER ledger (FLS = L+1, LLS = L+5). Until it
+   applies, the pool's AccountRoot / trade-IOU line still holds the unpaid
+   amount, and the XAH-/IOU-YIELD reconcile of the next command re-absorbed it
+   into the reserves as "yield": every later SWAP/REM priced on XAH/IOU already
+   promised to an earlier one. OWED is the running total of such in-flight
+   payouts; YIELD excludes it exactly like a pending ADD stash, cbak subtracts
+   the amount of each applied Payment/Remit read from the applied txn itself,
+   and anything left (EmitFailure, never applied) heals to 0 once no emit can
+   still apply: ledger_seq() > lastEmitLedger + AMM_OWED_W.
+   Key 0x04 + 31 zeros: 0x04 is used by no AMM build (0x01/0x02/0x03/0xC1), nor
+   by the raven (0x01/05/09/0A/0B/0F/10/11) or escape-hatch (0x22/0x50) hooks
+   on the pool accounts. cbak pending keys are emit hashes (2^-256 to collide).
+   The 72 B CFG is NOT grown — foreign readers read it with fixed buffers. */
+#define AMM_OWED_LEN      24U
+#define AMM_OWED_W         6U   /* every payout emit: LLS = (ledger_seq()+1)+4 = L+5 -> W = 5+1 */
+uint8_t amm_owed_key[32] = { [0] = 0x04U };
+uint8_t amm_owed_v[AMM_OWED_LEN];         /* bytes 20..23 = pad, never written (zero) */
+uint8_t amm_owed_zero[AMM_OWED_LEN];      /* all-zero record for the heal write */
+/* saturating u64 add (owed can never approach 2^64: bounded by pool funds) */
+#define AMM_SADD(acc, v) do { uint64_t _sv = (uint64_t)(v);                       \
+    (acc) = ((acc) > (~(uint64_t)0) - _sv) ? ~(uint64_t)0 : (acc) + _sv; } while (0)
+/* micro units of an emitted IOU XFL, rounded EXACTLY as cbak reads it back
+   (float_int(xfl, 6, 0) of the very XFL float_sto wrote). Never negative for a
+   float_set(-6, n>0) value; a failure adds 0 rather than a wrapped u64. */
+#define AMM_OWED_ADD_IOU(xfl) do { int64_t _om = float_int((xfl), 6, 0);         \
+    if (_om > 0) AMM_SADD(owedIou, _om); } while (0)
+/* persist the record; lastEmitLedger = this ledger (every caller emitted a payout) */
+#define AMM_OWED_SAVE() do {                                                      \
+    UINT64_TO_BUF(amm_owed_v + 0, owedXah);                                       \
+    UINT64_TO_BUF(amm_owed_v + 8, owedIou);                                       \
+    UINT32_TO_BUF(amm_owed_v + 16, cur_seq);                                      \
+    if (state_set(amm_owed_v, AMM_OWED_LEN, SBUF(amm_owed_key)) != AMM_OWED_LEN)  \
+        AMM_ROLLBACK("amm: owed write failed.");                                  \
+} while (0)
 
 #define AMM_ZERO(buf, len) \
     { for (uint32_t _z = 0; AMM_GUARD(len), _z < (uint32_t)(len); ++_z) (buf)[_z] = 0; }
@@ -362,6 +402,57 @@ int64_t cbak(uint32_t ctx)
 {
     _g(1, 1);
 
+    /* OWED settle. ctx==0 <=> the emitted txn APPLIED (tesSUCCESS or any tec —
+       xahaud calls back iff isTecClaim(result), with ctx 1 only for the
+       ttEMIT_FAILURE pseudo-txn). Either way the payout is resolved: on tes the
+       amount left the pool, on tec it stayed and becomes YIELD on the next
+       command (today's behaviour for a failed payout). The amount is read from
+       the APPLIED txn itself (otxn = the emitted txn), so it equals what the
+       emit site added: XAH = the Payment's native sfAmount; trade IOU = the
+       Remit's sfAmounts[0] (issuer == ISSUER param; the pool's own ALP Remits
+       carry issuer == the pool and are skipped), converted with the same
+       float_int(xfl, 6, 0) the emit side used. OfferCreate callbacks skip.
+       EmitFailure (ctx 1) carries no amount: the heal in hook() covers it. */
+    if (ctx == 0U) {
+        int64_t _ot = otxn_type();
+        uint8_t _oha[20], _osa[20], _oab[48];
+        int64_t _oal = -1;
+        if (((uint32_t)(_ot == ttPAYMENT) | (uint32_t)(_ot == ttREMIT))
+            && hook_account(SBUF(_oha)) == 20
+            && otxn_field(SBUF(_osa), sfAccount) == 20
+            && BUFFER_EQUAL_20(_oha, _osa)) {
+            if (_ot == ttPAYMENT)
+                _oal = otxn_field(SBUF(_oab), sfAmount);
+            else if (otxn_slot(1) == 1 && slot_subfield(1, sfAmounts, 2) == 2
+                     && slot_subarray(2, 0U, 3) == 3 && slot_subfield(3, sfAmount, 4) == 4)
+                _oal = slot(SBUF(_oab), 4);
+        }
+        uint64_t _odx = 0, _ody = 0;
+        if (_oal == 8) {
+            int64_t _od = AMOUNT_TO_DROPS(_oab);
+            if (_od > 0) _odx = (uint64_t)_od;
+        } else if (_oal == 48) {
+            uint8_t _oiss[20];
+            uint64_t _oraw = UINT64_FROM_BUF(_oab);
+            if (hook_param(SBUF(_oiss), SBUF_STR("ISSUER")) == 20
+                && BUFFER_EQUAL_20(_oab + 28, _oiss)
+                && (_oraw & 0x8000000000000000ULL)) {
+                int64_t _om = float_int((int64_t)(_oraw ^ 0x8000000000000000ULL), 6, 0);
+                if (_om > 0) _ody = (uint64_t)_om;
+            }
+        }
+        if ((_odx | _ody) != 0
+            && state(amm_owed_v, AMM_OWED_LEN, SBUF(amm_owed_key)) == AMM_OWED_LEN) {
+            uint64_t _ox = UINT64_FROM_BUF(amm_owed_v);
+            uint64_t _oy = UINT64_FROM_BUF(amm_owed_v + 8);
+            _ox = (_ox > _odx) ? (_ox - _odx) : 0;     /* clamp at 0 */
+            _oy = (_oy > _ody) ? (_oy - _ody) : 0;
+            UINT64_TO_BUF(amm_owed_v, _ox);
+            UINT64_TO_BUF(amm_owed_v + 8, _oy);        /* lastEmitLedger + pad kept */
+            state_set(amm_owed_v, AMM_OWED_LEN, SBUF(amm_owed_key));
+        }
+    }
+
     /* Recover the emit hash that this callback corresponds to. ctx==0 means
        the emitted txn was applied successfully (otxn_id is the emit hash
        on this hook invocation); ctx!=0 means it was rejected (the emit
@@ -498,6 +589,8 @@ static inline __attribute__((always_inline)) int64_t amm_emit_offers(
     uint32_t dao_bps, uint32_t feeccy)
 {
     _g(2, 1);
+    /* OWED: the ladder's OfferCreate emits are excluded — no tracked quantity is
+       lowered for them and nothing moves at emit; fills reach YIELD as before. */
 
     /* FEECCY=1 offer-ladder reprice (DAO fee-currency = XAH).
        Offer A (pool sells IOU, over-collects XAH) already accrues its margin
@@ -1201,6 +1294,33 @@ int64_t hook(uint32_t reserved)
     uint64_t cumPendXah = UINT64_FROM_BUF(cfg_val + AMM_CFG_PENDXAH);
     uint64_t cumPendIou = UINT64_FROM_BUF(cfg_val + AMM_CFG_PENDIOU);
 
+    /* OWED load + heal (see AMM_OWED_* above). Loaded before every YIELD
+       prelude and every value branch (nothing reconciles or pays before here).
+       Heal: once ledger_seq() > lastEmitLedger + W, every payout emitted at or
+       before lastEmitLedger is past its LastLedgerSequence (L+5): it either
+       applied (and its cbak already subtracted it) or never will. What is left
+       is an EmitFailure (no amount readable in cbak) or residue, whose funds
+       are STILL in the pool and still counted in owed — the two cancel in YIELD,
+       so a stale owed never over-pays anyone; it only delays recognising that
+       amount. Zeroing it here lets the up-branch absorb it as yield, exactly
+       today's behaviour for a failed payout. The record is rewritten (zeros,
+       never deleted: no OwnerCount churn against the reserve floor). */
+    uint32_t cur_seq = (uint32_t)ledger_seq();
+    uint64_t owedXah = 0, owedIou = 0;
+    if (state(amm_owed_v, AMM_OWED_LEN, SBUF(amm_owed_key)) == AMM_OWED_LEN) {
+        owedXah = UINT64_FROM_BUF(amm_owed_v);
+        owedIou = UINT64_FROM_BUF(amm_owed_v + 8);
+        if (((uint32_t)((owedXah | owedIou) != 0)
+             & (uint32_t)(cur_seq > (uint32_t)UINT32_FROM_BUF(amm_owed_v + 16) + AMM_OWED_W)) != 0) {
+            owedXah = 0;
+            owedIou = 0;
+            if (state_set(amm_owed_zero, AMM_OWED_LEN, SBUF(amm_owed_key)) != AMM_OWED_LEN)
+                AMM_ROLLBACK("amm: owed write failed.");
+        }
+    }
+    TRACEVAR(owedXah);
+    TRACEVAR(owedIou);
+
     TRACEVAR(reserveXah);
     TRACEVAR(reserveIou);
     TRACEVAR(totalShares);
@@ -1310,6 +1430,10 @@ int64_t hook(uint32_t reserved)
         uint64_t pend_x_track = cumPendXah;
         if (((uint32_t)(pre_pend_side == AMM_PEND_SIDE_XAH) & (uint32_t)(pend_x_track < pre_pend_amt)) != 0)
             pend_x_track = pre_pend_amt;
+        /* OWED: XAH already paid out by an emitted-but-unapplied Payment is still
+           on the AccountRoot. Exclude it like a stash — folded in here so it
+           lands in BOTH the up-branch `tracked` and the down-branch `excl_x`. */
+        AMM_SADD(pend_x_track, owedXah);
         if (tracked > (~(uint64_t)0) - pend_x_track) tracked = ~(uint64_t)0;
         else tracked += pend_x_track;
         if (ledger_balance_drops > tracked)
@@ -1468,6 +1592,9 @@ int64_t hook(uint32_t reserved)
         uint64_t pend_y_track = cumPendIou;
         if (((uint32_t)(pre_pend_side == AMM_PEND_SIDE_IOU) & (uint32_t)(pend_y_track < pre_pend_amt)) != 0)
             pend_y_track = pre_pend_amt;
+        /* OWED: trade IOU already paid out by an emitted-but-unapplied Remit is
+           still on the line — excluded in `tracked_iou` AND `excl_iou`. */
+        AMM_SADD(pend_y_track, owedIou);
         if (tracked_iou > (~(uint64_t)0) - pend_y_track) tracked_iou = ~(uint64_t)0;
         else tracked_iou += pend_y_track;
         if (ledger_iou > tracked_iou)
@@ -2010,6 +2137,7 @@ int64_t hook(uint32_t reserved)
             amm_remit_tx[AMM_REMIT_FEE_OUT + 6] = (uint8_t)((fee_lp >>  8) & 0xFFU);
             amm_remit_tx[AMM_REMIT_FEE_OUT + 7] = (uint8_t)( fee_lp        & 0xFFU);
             uint8_t eh_lp[32];
+            /* OWED: excluded — the pool's OWN LP token (issuer = pool), no XAH/trade IOU moves */
             if (emit(SBUF(eh_lp), SBUF(amm_remit_tx)) < 0)
                 AMM_ROLLBACK("amm: ALP emit.");
             /* cbak protection: write pending entry keyed by emit hash so
@@ -2196,6 +2324,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh[32];
             if (emit(SBUF(eh), amm_pay_tx, AMM_PAY_SIZE) < 0)
                 AMM_ROLLBACK("amm: emit XAH failed.");
+            AMM_SADD(owedXah, xah_emit);                       /* OWED: REM XAH leg */
         }
 
         /* ---- emit IOU via Remit (auto-creates trustline on LP) ---- */
@@ -2225,6 +2354,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh2[32];
             if (emit(SBUF(eh2), SBUF(amm_remit_tx)) < 0)
                 AMM_ROLLBACK("amm: REM remit emit.");
+            AMM_OWED_ADD_IOU(xfl_r);                           /* OWED: REM IOU leg */
         }
 
         /* Persist LP state — only for legacy path. Tokenized REM had no
@@ -2247,6 +2377,7 @@ int64_t hook(uint32_t reserved)
         UINT64_TO_BUF(cfg_val + AMM_CFG_DAOY, cumDaoIou);
         if (state_set(cfg_val, AMM_CFG_LEN, SBUF(cfg_key)) != AMM_CFG_LEN)
             AMM_ROLLBACK("amm: cfg write failed (REM).");
+        AMM_OWED_SAVE();
 
         AMM_ACCEPT_AFTER_EMIT("amm: REM queued emits.");
     }
@@ -2327,6 +2458,7 @@ int64_t hook(uint32_t reserved)
         amm_remit_tx[AMM_REMIT_FEE_OUT + 6] = (uint8_t)((mfee >>  8) & 0xFFU);
         amm_remit_tx[AMM_REMIT_FEE_OUT + 7] = (uint8_t)( mfee        & 0xFFU);
         uint8_t meh[32];
+        /* OWED: excluded — ALP (issuer = pool) for legacy state shares, no pool funds */
         if (emit(SBUF(meh), SBUF(amm_remit_tx)) < 0)
             AMM_ROLLBACK("amm: MIGRATE emit.");
         state_set(0, 0, SBUF(mlp_key));
@@ -2580,6 +2712,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh[32];
             if (emit(SBUF(eh), SBUF(amm_remit_tx)) < 0)
                 AMM_ROLLBACK("amm: SWAP remit emit.");
+            AMM_OWED_ADD_IOU(xfl_s);                           /* OWED: SWAP IOU out */
         }
         else
         {
@@ -2598,6 +2731,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh[32];
             if (emit(SBUF(eh), amm_pay_tx, AMM_PAY_SIZE) < 0)
                 AMM_ROLLBACK("amm: emit swap XAH failed.");
+            AMM_SADD(owedXah, out_amt);                        /* OWED: SWAP XAH out */
         }
 
         /* DAO auto-flush: emit accumulated fees to dao_dest when XAH
@@ -2620,6 +2754,7 @@ int64_t hook(uint32_t reserved)
                 uint8_t deh[32];
                 if (emit(SBUF(deh), amm_pay_tx, AMM_PAY_SIZE) < 0)
                     AMM_ROLLBACK("amm: dao auto-emit XAH failed.");
+                AMM_SADD(owedXah, cumDaoXah);                  /* OWED: DAO flush XAH */
                 cumDaoXah = 0;
             }
             if (cumDaoIou > 0)
@@ -2647,8 +2782,10 @@ int64_t hook(uint32_t reserved)
                         amm_remit_tx[AMM_REMIT_FEE_OUT + 6] = (uint8_t)((fee_af >>  8) & 0xFFU);
                         amm_remit_tx[AMM_REMIT_FEE_OUT + 7] = (uint8_t)( fee_af        & 0xFFU);
                         uint8_t deh2[32];
-                        if (emit(SBUF(deh2), SBUF(amm_remit_tx)) >= 0)
+                        if (emit(SBUF(deh2), SBUF(amm_remit_tx)) >= 0) {
+                            AMM_OWED_ADD_IOU(dxfl);            /* OWED: DAO flush IOU */
                             cumDaoIou = 0;
+                        }
                     }
                 }
                 /* IOU emit failure is non-fatal — XAH already sent,
@@ -2666,6 +2803,7 @@ int64_t hook(uint32_t reserved)
         UINT64_TO_BUF(cfg_val + AMM_CFG_DAOY, cumDaoIou);
         if (state_set(cfg_val, AMM_CFG_LEN, SBUF(cfg_key)) != AMM_CFG_LEN)
             AMM_ROLLBACK("amm: cfg write failed (SWAP).");
+        AMM_OWED_SAVE();
 
         AMM_ACCEPT_AFTER_EMIT("amm: SWAP executed.");
     }
@@ -2718,6 +2856,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh[32];
             if (emit(SBUF(eh), amm_pay_tx, AMM_PAY_SIZE) < 0)
                 AMM_ROLLBACK("amm: dao claim: emit XAH failed.");
+            AMM_SADD(owedXah, claim_xah);                      /* OWED: DAOCLAIM XAH */
             cumDaoXah = 0;
         }
 
@@ -2747,6 +2886,7 @@ int64_t hook(uint32_t reserved)
             uint8_t eh2[32];
             if (emit(SBUF(eh2), SBUF(amm_remit_tx)) < 0)
                 AMM_ROLLBACK("amm: DAOCLAIM remit emit.");
+            AMM_OWED_ADD_IOU(xfl_dc);                          /* OWED: DAOCLAIM IOU */
             cumDaoIou = 0;
         }
 
@@ -2759,6 +2899,7 @@ int64_t hook(uint32_t reserved)
         UINT64_TO_BUF(cfg_val + AMM_CFG_DAOY, cumDaoIou);
         if (state_set(cfg_val, AMM_CFG_LEN, SBUF(cfg_key)) != AMM_CFG_LEN)
             AMM_ROLLBACK("amm: cfg write failed (DAOCLAIM).");
+        AMM_OWED_SAVE();
 
         AMM_ACCEPT_AFTER_EMIT("amm: DAOCLAIM queued emits.");
     }
