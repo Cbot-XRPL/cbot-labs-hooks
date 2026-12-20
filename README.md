@@ -22,6 +22,7 @@ everything.
 | basic | [**ba-cron**](basic/ba-cron/) | Auto-claims your Xahau **Balance Reward** (~4% APY) every ~30 days, forever, hands-off. | Live on mainnet |
 | basic | [**uritoken-broker**](basic/uritoken-broker/) | Ephemeral **URIToken (NFT) broker**: buyer sends one XAH Payment, the hook buys the listed token, remits it to the buyer, routes the broker fee, auto-refunds a failed buy. Mirror of [xahau-uritoken-broker](https://github.com/Cbot-XRPL/xahau-uritoken-broker). | Live on mainnet |
 | defi / pools | [**amm-v2**](defi/pools/amm-v2/) | **Constant-product AMM** (XAH ⇄ one IOU): LP shares as an IOU, swap fee in bps, optional DAO fee escrow, DEX offer mirroring. The exact build on the three onexah.io pools. | Live on mainnet (externally audited) |
+| defi / pools | [**amm-v2-factory**](defi/pools/amm-v2-factory/) | **Newest AMM builds** (2026-12-19) for new pools, as installed by the onexah.io Liquidity Factory: `E610750B` XAH ⇄ token and `960FA17E` token ⇄ token. Corrected reserve-floor accounting, claims for payouts that fail, XAH fee float on token ⇄ token pools, no EXEC path. | Tested (hookz + testnet) |
 
 More to come — this repo is where we publish them. Each release folder has its own README with the hook hash, what it can and cannot do, and the install walk-through.
 

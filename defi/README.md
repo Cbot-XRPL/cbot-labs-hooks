@@ -4,7 +4,7 @@ DeFi building-block hooks for Xahau, grouped by role:
 
 | Folder | For | Published |
 |--------|-----|-----------|
-| [`pools/`](pools/) | AMM / liquidity-pool hooks | [**amm-v2**](pools/amm-v2/) — constant-product XAH ⇄ IOU pool, the build live on the onexah.io pools |
+| [`pools/`](pools/) | AMM / liquidity-pool hooks | [**amm-v2**](pools/amm-v2/) — constant-product XAH ⇄ IOU pool, the build live on the onexah.io pools · [**amm-v2-factory**](pools/amm-v2-factory/) — newest builds for new pools (XAH ⇄ token `E610750B`, token ⇄ token `960FA17E`) |
 | `staking/` | staking + reward-distribution hooks | *(coming)* |
 | `dao/` | governance, voting, and treasury hooks | *(coming)* |
 

@@ -18,6 +18,11 @@ verifiable against those live accounts.
 | `HookOn` | `…F77F…BFFFFE` → fires on `Payment` (0) and `Invoke` (99) |
 | Live on | `rAMMznwkgL1BB6o4eYWufMAdy6t1LPgnf` (XAH/EVR) · `rLPXFdgvriFHXt7WYybqJSu49Ff5DRzq1u` (XAH/XXX) · `rRLPRi86xXjq8QmuvcpUfN6dg3etmCNHT` (XAH/RVN) |
 
+> 🆕 **Newer build for new pools: [amm-v2-factory](../amm-v2-factory/)** (`E610750B` XAH ⇄ token, `960FA17E` token ⇄ token, 2026-12-19).
+> It fixes the **reserve-floor accounting**: `OwnerCount` was read after `slot_subfield(9, sfBalance, 9)` had overwritten slot 9,
+> so the floor was a constant 1 XAH. It also adds payout-time headroom, claims for payouts that fail (`CMD=CLAIM`) and an XAH fee float on
+> token ⇄ token pools, and it removes the EXEC governance path (factory pools are not DAO-governed). Use it for a new pool.
+
 > ⚠ **SECURITY UPGRADE — if you deployed this pool from a release before 2026-12-13
 > (`9513A84D`, `834741D6` or older), upgrade to `CC8B4BFD` now.** This one IS
 > externally triggerable and costs LPs money:
